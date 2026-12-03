@@ -828,6 +828,9 @@ trait Authenticator: Send + Sync {
     fn check_request(&self, request: &AuthRequest) -> anyhow::Result<()>;
 }
 
+/// The least time between two checks of an authenticator's key files on disk.
+const RELOAD_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Authenticator that accepts every request.
 ///
 /// Pushed explicitly when authentication is delegated to a lower layer

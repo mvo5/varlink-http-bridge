@@ -6,11 +6,11 @@ use log::{info, warn};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use varlink_http_bridge::sysconf::{CredentialsLoader, current_key_sources, find_config};
 
-use crate::{AuthRequest, Authenticator};
+use crate::{AuthRequest, Authenticator, RELOAD_INTERVAL};
 
 /// Prefix for generated API keys so a leaked key is recognizable
 /// (e.g. by secret scanners) as belonging to this service.
@@ -136,6 +136,8 @@ impl ApiKeysFile {
 
 struct ApiKeyCache {
     files: HashMap<PathBuf, ApiKeysFile>,
+    /// When the files were last checked for a change.
+    last_check: Instant,
 }
 
 impl ApiKeyCache {
@@ -155,7 +157,10 @@ impl ApiKeyCache {
                 ),
             }
         }
-        Ok(Self { files })
+        Ok(Self {
+            files,
+            last_check: Instant::now(),
+        })
     }
 
     fn key_count(&self) -> usize {
@@ -203,7 +208,7 @@ impl ApiKeyCache {
     }
 
     /// If any tracked path has changed on disk, re-read it; a path with a
-    /// transient stat error keeps its cached keys (retried on the next call).
+    /// transient stat error keeps its cached keys (retried on the next check).
     fn maybe_reload(&mut self, paths: &[PathBuf]) {
         if self.any_mtime_changed(paths) {
             self.reload(paths);
@@ -299,6 +304,36 @@ impl ApiKeyAuthenticator {
         current_key_sources(&self.paths, self.creds.as_ref(), API_KEY_CREDENTIALS)
     }
 
+    /// Re-reads the key files that changed on disk, at most once per
+    /// [`RELOAD_INTERVAL`].
+    fn maybe_reload(&self, now: Instant) {
+        {
+            // Every request would otherwise stat every key file and list the
+            // credentials directory before it is authenticated; once a second
+            // keeps that off the request path, and a change still lands
+            // within the second.
+            let mut keys = self.keys.lock().unwrap();
+            if now.duration_since(keys.last_check) < RELOAD_INTERVAL {
+                return;
+            }
+            keys.last_check = now;
+        }
+        // enumerated outside the lock, it touches the filesystem
+        let Ok(paths) = self.current_key_sources().inspect_err(|e| {
+            warn!("cannot enumerate credentials: {e}, skipping reload (keeping cached API keys)");
+        }) else {
+            return;
+        };
+        self.keys.lock().unwrap().maybe_reload(&paths);
+    }
+
+    /// Checks the files as if the interval had passed.
+    #[cfg(test)]
+    pub(crate) fn reload_for_test(&self) {
+        let due = self.keys.lock().unwrap().last_check + RELOAD_INTERVAL;
+        self.maybe_reload(due);
+    }
+
     pub(crate) fn key_count(&self) -> usize {
         self.keys.lock().unwrap().key_count()
     }
@@ -316,14 +351,8 @@ impl std::fmt::Debug for ApiKeyAuthenticator {
 
 impl Authenticator for ApiKeyAuthenticator {
     fn check_request(&self, request: &AuthRequest) -> anyhow::Result<()> {
-        // enumerate before taking the lock, it touches the filesystem
-        let paths = self.current_key_sources().inspect_err(|e| {
-            warn!("cannot enumerate credentials: {e}, skipping reload (keeping cached API keys)");
-        });
-        let mut keys = self.keys.lock().unwrap();
-        if let Ok(paths) = paths {
-            keys.maybe_reload(&paths);
-        }
+        self.maybe_reload(Instant::now());
+        let keys = self.keys.lock().unwrap();
 
         let token_str = request.bearer_token()?;
         validate_api_key(token_str)?;
@@ -457,4 +486,25 @@ pub(crate) fn run_gen_api_key(cmd: GenApiKey) -> anyhow::Result<()> {
         eprintln!("  varlink-httpd --auth=api-key --api-keys={output_path}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Checks that a key file appearing on disk is not seen within the
+    /// interval and is seen once it has passed.
+    #[test]
+    fn a_change_on_disk_is_checked_for_once_per_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("api-keys");
+        let auth = ApiKeyAuthenticator::new(vec![path.clone()], None).unwrap();
+        let start = auth.keys.lock().unwrap().last_check;
+        append_api_key(&path, &generate_api_key(), None).unwrap();
+
+        auth.maybe_reload(start);
+        assert_eq!(auth.key_count(), 0, "checked again within the interval");
+        auth.maybe_reload(start + RELOAD_INTERVAL);
+        assert_eq!(auth.key_count(), 1, "not checked after the interval");
+    }
 }

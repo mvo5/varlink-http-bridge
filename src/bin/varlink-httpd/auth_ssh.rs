@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Instant, SystemTime};
 
-use crate::{AuthRequest, Authenticator};
+use crate::{AuthRequest, Authenticator, RELOAD_INTERVAL};
 use varlink_http_bridge::sshauth_token::{SSHAUTH_NONCE_HEADER, SignedParts, UnverifiedToken};
 use varlink_http_bridge::sysconf::{CredentialsLoader, current_key_sources};
 
@@ -99,6 +99,8 @@ impl MtimeSnapshot {
 
 struct KeyCache {
     files: HashMap<PathBuf, AuthKeysFile>,
+    /// When the files were last checked for a change.
+    last_check: Instant,
 }
 
 impl KeyCache {
@@ -118,7 +120,10 @@ impl KeyCache {
                 ),
             }
         }
-        Ok(Self { files })
+        Ok(Self {
+            files,
+            last_check: Instant::now(),
+        })
     }
 
     /// Number of distinct key fingerprints across all tracked files.
@@ -164,7 +169,7 @@ impl KeyCache {
 
     /// If any tracked path has changed on disk, re-read it; transient
     /// stat errors are logged and the cache is left untouched (retried
-    /// on the next call).
+    /// on the next check).
     fn maybe_reload(&mut self, paths: &[PathBuf]) {
         match MtimeSnapshot::take(paths) {
             Ok(on_disk) => {
@@ -174,7 +179,7 @@ impl KeyCache {
             }
             Err((path, e)) => {
                 // Transient error (permissions, IO): skip this reload cycle
-                // rather than risk dropping valid keys. Retry next request.
+                // rather than risk dropping valid keys. Retry next check.
                 warn!(
                     "cannot stat {}: {e}, skipping reload (keeping cached keys)",
                     path.display()
@@ -322,7 +327,20 @@ impl SshKeyAuthenticator {
         self.authorized_keys.lock().unwrap().unique_key_count()
     }
 
-    fn maybe_reload(&self) {
+    /// Re-reads the key files that changed on disk, at most once per
+    /// [`RELOAD_INTERVAL`].
+    fn maybe_reload(&self, now: Instant) {
+        {
+            // Every request would otherwise stat every key file and list the
+            // credentials directory before it is authenticated; once a second
+            // keeps that off the request path, and a change still lands
+            // within the second.
+            let mut cache = self.authorized_keys.lock().unwrap();
+            if now.duration_since(cache.last_check) < RELOAD_INTERVAL {
+                return;
+            }
+            cache.last_check = now;
+        }
         let Ok(paths) = current_key_sources(
             &self.paths,
             self.creds.as_ref(),
@@ -343,9 +361,11 @@ impl SshKeyAuthenticator {
         self
     }
 
+    /// Checks the files as if the interval had passed.
     #[cfg(test)]
     pub(crate) fn reload_for_test(&self) {
-        self.maybe_reload();
+        let due = self.authorized_keys.lock().unwrap().last_check + RELOAD_INTERVAL;
+        self.maybe_reload(due);
     }
 }
 
@@ -429,7 +449,7 @@ pub(crate) fn create_ssh_authenticator(
 
 impl Authenticator for SshKeyAuthenticator {
     fn check_request(&self, request: &AuthRequest) -> anyhow::Result<()> {
-        self.maybe_reload();
+        self.maybe_reload(Instant::now());
 
         let (method, path) = (request.method, request.path);
         let token_str = request.bearer_token()?;
@@ -465,5 +485,30 @@ impl Authenticator for SshKeyAuthenticator {
             fp = verified.fingerprint()
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Checks that a key file appearing on disk is not seen within the
+    /// interval and is seen once it has passed.
+    #[test]
+    fn a_change_on_disk_is_checked_for_once_per_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("authorized_keys");
+        let auth = SshKeyAuthenticator::new(vec![path.clone()], None).unwrap();
+        let start = auth.authorized_keys.lock().unwrap().last_check;
+        std::fs::write(
+            &path,
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILXMMMxwYv/xgVDjEPkTpY+8zSD1Q6U0u/H5z0m/vTKH t\n",
+        )
+        .unwrap();
+
+        auth.maybe_reload(start);
+        assert_eq!(auth.key_count(), 0, "checked again within the interval");
+        auth.maybe_reload(start + RELOAD_INTERVAL);
+        assert_eq!(auth.key_count(), 1, "not checked after the interval");
     }
 }

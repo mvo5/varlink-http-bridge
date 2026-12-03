@@ -4324,6 +4324,7 @@ mod apikey_tests {
         // The file appearing later is picked up without a restart.
         let key = crate::auth_api_key::generate_api_key();
         append_api_key(&keys_path, &key, None).unwrap();
+        auth.reload_for_test();
         let header = format!("Bearer {key}");
         check_request(&auth, "GET", "/sockets", Some(&header), None, None)
             .expect("API key from newly appeared file must be accepted");
@@ -4410,12 +4411,14 @@ mod apikey_tests {
         let late_key = crate::auth_api_key::generate_api_key();
         let cred = creds_dir.path().join("varlink-httpd.api-keys.late");
         append_api_key(&cred, &late_key, None).unwrap();
+        auth.reload_for_test();
         let header = format!("Bearer {late_key}");
         check_request(&auth, "GET", "/sockets", Some(&header), None, None)
             .expect("a credential appearing later must be picked up");
 
         // and removing it revokes the keys it contributed
         std::fs::remove_file(&cred).unwrap();
+        auth.reload_for_test();
         assert!(
             check_request(&auth, "GET", "/sockets", Some(&header), None, None).is_err(),
             "a removed credential must not keep working"
@@ -4444,6 +4447,7 @@ mod apikey_tests {
         // with ENOTDIR, which is not the "no credentials" NotFound case
         std::fs::remove_dir_all(&creds_dir).unwrap();
         std::fs::write(&creds_dir, b"").unwrap();
+        auth.reload_for_test();
         check_request(&auth, "GET", "/sockets", Some(&header), None, None)
             .expect("an enumeration error must keep the cached keys");
         assert_eq!(auth.key_count(), 1);
@@ -4473,6 +4477,7 @@ mod apikey_tests {
         std::fs::write(broken.parent().unwrap(), b"").unwrap();
         let late_key = crate::auth_api_key::generate_api_key();
         append_api_key(&good, &late_key, None).unwrap();
+        auth.reload_for_test();
         let header = format!("Bearer {late_key}");
         check_request(&auth, "GET", "/sockets", Some(&header), None, None)
             .expect("the readable source must still be reloaded");
@@ -4483,6 +4488,7 @@ mod apikey_tests {
     fn test_api_key_auth_drops_keys_when_file_removed() {
         let (auth, key, keys_path) = make_test_api_key_auth();
         std::fs::remove_file(&keys_path).unwrap();
+        auth.reload_for_test();
         let header = format!("Bearer {key}");
         let result = check_request(&auth, "GET", "/sockets", Some(&header), None, None);
         assert!(

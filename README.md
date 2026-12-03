@@ -507,8 +507,8 @@ locations:
 
 Keys from 2, 3 and 4 are merged and deduplicated.
 
-All sources are re-read when they change (checked lazily on each
-request), so key updates need no restart. Note that systemd imports
+All sources are re-read when they change (checked at most once a
+second), so key updates need no restart. Note that systemd imports
 credentials only at service start: updating credential-sourced keys
 requires a `systemctl reload varlink-httpd` to refresh the imported
 credentials, which needs systemd >= 260 (`RefreshOnReload=`). On older
