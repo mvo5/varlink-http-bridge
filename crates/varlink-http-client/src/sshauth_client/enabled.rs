@@ -125,36 +125,49 @@ impl SshSignature {
     }
 
     /// Try connecting with each available SSH key, retrying on 401;
-    /// `Ok(None)` when no key is available.
+    /// `Ok(None)` when no key is available or the connection is plain;
+    /// a plain connection is refused when a key is configured.
     ///
     /// When keys exist but none was ever presented to the server (all
     /// failed to sign), one unauthenticated attempt is made and the
     /// server decides whether to allow that.
     async fn connect_with_retry(&self, url: &str) -> Result<Option<WebSocket>> {
-        if !crate::url_is_tls(url) {
+        // decided on the connection, not on the URL: the scheme is not what
+        // the transport goes by, and a signature without the channel binding
+        // is worthless. Nothing has been sent yet.
+        let (stream, request, tcb) = self.transport.connect(url).await?;
+        let Some(tcb) = tcb else {
             if self.configured() {
                 bail!("{VARLINK_SSH_KEY_ENV} is set but {url} is not TLS, SSH auth needs TLS");
             }
-            debug!("plain transport, not offering SSH auth");
+            // not handed on: the unauthenticated fallback connects itself,
+            // and a 401 on it is then not blamed on SSH auth
+            debug!("{url} is not TLS, not offering SSH auth");
             return Ok(None);
-        }
-
+        };
+        // listed only now: a plain connection never needs the keys, and the
+        // agent behind a stale SSH_AUTH_SOCK is not there to list them
         let keys = list_ssh_keys(self.key_path.as_deref(), self.auth_sock.as_deref()).await?;
         if keys.is_empty() {
             return Ok(None);
         }
-        let ws = try_each_key(&keys, async |key| {
-            let (stream, mut request, tcb) = self.transport.connect(url).await?;
+        // the first key goes over the connection already open, each further
+        // key over a new one
+        let mut open = Some((stream, request, tcb));
+        try_each_key(&keys, async |key| {
+            let (stream, mut request, tcb) = if let Some(connection) = open.take() {
+                connection
+            } else {
+                let (stream, request, tcb) = self.transport.connect(url).await?;
+                let tcb = tcb.with_context(|| format!("{url} is not TLS on reconnect"))?;
+                (stream, request, tcb)
+            };
             if let Some(key) = key {
-                let tcb = tcb
-                    .as_ref()
-                    .context("TLS connection without channel binding")?;
-                add_auth_headers(&mut request, key, tcb).await?;
+                add_auth_headers(&mut request, key, &tcb).await?;
             }
-            crate::ws_upgrade(request, stream, true).await
+            crate::ws_upgrade(request, stream, true).await.map(Some)
         })
-        .await?;
-        Ok(Some(ws))
+        .await
     }
 }
 
@@ -678,5 +691,39 @@ MC4CAQAwBQYDK2VwBCIEIJp/ivWBrtAi7u6Z72WTMWrpu1zVlz4Ls6+mJkD8mu2c
         .await;
         assert!(result.is_err());
         assert_eq!(attempts.get(), 1);
+    }
+
+    /// Checks that a plain connection is dropped without a credential and
+    /// without the agent being asked, so a stale `SSH_AUTH_SOCK` does not
+    /// stop it.
+    #[tokio::test]
+    async fn test_a_plain_connection_does_not_ask_the_agent() {
+        let auth_sock = "/nonexistent/agent.sock";
+        let err = list_ssh_keys(None, Some(auth_sock))
+            .await
+            .err()
+            .expect("the agent must be unreachable");
+        assert!(
+            format!("{err:#}").contains("listing ssh-agent keys"),
+            "{err:#}"
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/", listener.local_addr().unwrap());
+        let seen = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt as _;
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            conn.read_to_end(&mut buf).await.unwrap();
+            buf
+        });
+
+        let auth = SshSignature::new(None, Some(auth_sock.into()), Transport::default()).unwrap();
+        let ws = auth.connect_with_retry(&url).await.unwrap();
+        assert!(
+            ws.is_none(),
+            "SSH auth must not apply to a plain connection"
+        );
+        assert!(seen.await.unwrap().is_empty(), "bytes were sent");
     }
 }

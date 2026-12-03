@@ -6,9 +6,9 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use futures_util::future::LocalBoxFuture;
-use log::debug;
+use log::{debug, warn};
 
 use varlink_http_core::secret_file::{SecretAccess, read_secret_file};
 
@@ -38,14 +38,16 @@ fn key_from_file(path: &Path) -> Result<Option<String>> {
     Ok((!key.is_empty()).then(|| key.to_string()))
 }
 
-/// The environment wins over the file, so a one-off key can override the
-/// configured one without editing it away.
-fn api_key() -> Result<Option<String>> {
+/// Returns the API key from the environment or the config file, and
+/// whether it came from the file.
+fn api_key() -> Result<Option<(String, bool)>> {
+    // the environment wins over the file, so a one-off key can override
+    // the configured one without editing it away
     if let Ok(key) = std::env::var(VARLINK_API_KEY_ENV) {
         let key = key.trim();
         if !key.is_empty() {
             debug!("API key auth: using the key from {VARLINK_API_KEY_ENV}");
-            return Ok(Some(key.to_string()));
+            return Ok(Some((key.to_string(), false)));
         }
     }
     let Some(path) = api_key_path() else {
@@ -55,12 +57,15 @@ fn api_key() -> Result<Option<String>> {
     if key.is_some() {
         debug!("API key auth: using the key from {}", path.display());
     }
-    Ok(key)
+    Ok(key.map(|key| (key, true)))
 }
 
 pub(crate) struct ApiKeyBearer {
     key: String,
     transport: Transport,
+    /// Whether the key came from the config file rather than from the
+    /// environment or the caller.
+    from_file: bool,
 }
 
 /// The key from `VARLINK_API_KEY` or the `api-key` config file, if any.
@@ -68,19 +73,33 @@ pub(crate) struct ApiKeyBearer {
 /// # Errors
 /// Returns an error if the file exists but cannot be used, e.g. because it
 /// is readable by others.
-pub(crate) fn auth_from_env() -> Result<Option<Auth>> {
-    Ok(api_key()?.map(Auth::ApiKey))
+pub(crate) fn auth_from_env() -> Result<Option<(Auth, bool)>> {
+    Ok(api_key()?.map(|(key, from_file)| (Auth::ApiKey(key), from_file)))
 }
 
 impl ApiKeyBearer {
-    pub(crate) fn new(key: String, transport: Transport) -> Self {
-        Self { key, transport }
+    pub(crate) fn new(key: String, transport: Transport, from_file: bool) -> Self {
+        Self {
+            key,
+            transport,
+            from_file,
+        }
     }
 
     /// One credential only, so unlike the SSH method there is nothing to
     /// retry.
     async fn connect_with_key(&self, url: &str) -> Result<Option<WebSocket>> {
         let (stream, mut request, tcb) = self.transport.connect(url).await?;
+        // decided on the connection, not on the URL: the scheme is not
+        // what the transport goes by, and a bearer key in the clear is the
+        // key for whoever reads the wire. Nothing has been sent yet.
+        if tcb.is_none() {
+            if !self.from_file {
+                bail!("an API key is set but {url} is not TLS, API key auth needs TLS");
+            }
+            warn!("{url} is not TLS, not sending the API key from the config file");
+            return Ok(None);
+        }
         let mut value: http::HeaderValue = format!("Bearer {}", self.key)
             .parse()
             .context("the API key is not a valid HTTP header value")?;
@@ -143,6 +162,52 @@ mod tests {
         // a root-owned /etc copy shared with a group is a supported setup
         write_fake_key(&path, "vhb_abc\n", 0o640);
         assert_eq!(key_from_file(&path).unwrap().as_deref(), Some("vhb_abc"));
+    }
+
+    /// Starts a plain TCP server that returns everything it was sent
+    /// once the client hangs up.
+    async fn plain_server() -> (String, tokio::task::JoinHandle<Vec<u8>>) {
+        use tokio::io::AsyncReadExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            conn.read_to_end(&mut buf).await.unwrap();
+            buf
+        });
+        (addr.to_string(), seen)
+    }
+
+    /// Checks that the key stays in the client when the connection turns
+    /// out to have no TLS, whatever the URL said.
+    #[tokio::test]
+    async fn test_api_key_is_not_sent_over_a_plain_transport() {
+        for scheme in ["ws", "HTTPS"] {
+            let (addr, seen) = plain_server().await;
+            let bearer = ApiKeyBearer::new("vhb_secret".into(), Transport::default(), false);
+            let url = format!("{scheme}://{addr}/");
+            let err = bearer
+                .connect_with_key(&url)
+                .await
+                .err()
+                .expect("a plain transport must be refused");
+            assert!(format!("{err:#}").contains("not TLS"), "{url}: {err:#}");
+            assert!(seen.await.unwrap().is_empty(), "{url}: bytes were sent");
+        }
+
+        let (addr, seen) = plain_server().await;
+        let bearer = ApiKeyBearer::new("vhb_secret".into(), Transport::default(), true);
+        let ws = bearer
+            .connect_with_key(&format!("ws://{addr}/"))
+            .await
+            .unwrap();
+        assert!(
+            ws.is_none(),
+            "a key from the config file is skipped, not sent"
+        );
+        assert!(seen.await.unwrap().is_empty(), "bytes were sent");
     }
 
     #[test]

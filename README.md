@@ -730,8 +730,9 @@ first one that accepts wins.
 
 > **TLS is required in production.** An API key has no
 > proof-of-possession: anyone who captures it can replay it. Only
-> transport TLS (or a non-sniffable transport like vsock) protects it
-> in flight. For stronger per-request authentication use SSH key auth.
+> transport TLS protects it in flight, so the client refuses to send
+> it over a plain transport, `vsock://` included. For stronger
+> per-request authentication use SSH key auth.
 
 ### Server setup
 

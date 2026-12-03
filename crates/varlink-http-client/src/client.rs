@@ -82,11 +82,16 @@ impl Client {
     /// e.g. because it is readable by others.
     pub fn from_env() -> Result<Self> {
         let mut auths = Vec::new();
-        auths.extend(crate::api_key_client::auth_from_env()?);
+        let mut api_key_from_file = false;
+        if let Some((auth, from_file)) = crate::api_key_client::auth_from_env()? {
+            auths.push(auth);
+            api_key_from_file = from_file;
+        }
         auths.extend(crate::sshauth_client::auth_from_env());
         ClientBuilder {
             transport: Transport::from_env(),
             auths,
+            api_key_from_file,
         }
         .build()
     }
@@ -172,6 +177,9 @@ pub struct ClientBuilder {
     transport: Transport,
     /// In the order given, which is the precedence.
     auths: Vec<Auth>,
+    /// The API key in `auths` came from the config file rather than from
+    /// the environment or the caller.
+    api_key_from_file: bool,
 }
 
 impl ClientBuilder {
@@ -226,9 +234,11 @@ impl ClientBuilder {
         for auth in self.auths {
             let transport = self.transport.clone();
             methods.push(match auth {
-                Auth::ApiKey(key) => {
-                    Box::new(crate::api_key_client::ApiKeyBearer::new(key, transport))
-                }
+                Auth::ApiKey(key) => Box::new(crate::api_key_client::ApiKeyBearer::new(
+                    key,
+                    transport,
+                    self.api_key_from_file,
+                )),
                 Auth::SshKey { path, agent } => Box::new(crate::sshauth_client::SshSignature::new(
                     Some(path),
                     agent,
