@@ -14,6 +14,7 @@ use openssl::x509::X509;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::{ClientCert, Roots, ServerCert, Verify};
+use crate::secret_file::{SecretAccess, check_secret_file};
 use crate::{TLS_CHANNEL_BINDING_LABEL, TLS_CHANNEL_BINDING_LEN, TlsChannelBinding};
 
 /// An established TLS session over `S`.
@@ -134,7 +135,8 @@ impl Acceptor {
     ///
     /// # Errors
     /// Returns an error if `certs` is empty, a pair cannot be loaded or does
-    /// not match, or two certificates have keys of the same type.
+    /// not match, a key is readable by others, or two certificates have
+    /// keys of the same type.
     pub fn new(certs: &[ServerCert], require_client_cert: bool) -> anyhow::Result<Self> {
         if certs.is_empty() {
             bail!("no server certificate given");
@@ -149,6 +151,11 @@ impl Acceptor {
         let mut loaded: Vec<(&Path, PKey<Private>)> = Vec::with_capacity(certs.len());
         for pair in certs {
             let cert_path = utf8_path(&pair.cert, "certificate")?;
+            // the key is read by path, so the check is on the path too;
+            // a key that others can read is no secret, a group may share it
+            check_secret_file(&pair.key, SecretAccess::OwnerAndGroup).with_context(|| {
+                format!("checking the permissions of key {}", pair.key.display())
+            })?;
             let pkey = load_and_check_key(cert_path, &pair.key)?;
             builder
                 .set_certificate_chain_file(cert_path)
@@ -266,8 +273,8 @@ impl Connector {
     /// `roots`.
     ///
     /// # Errors
-    /// Returns an error if a file cannot be loaded, or the client
-    /// certificate and key do not match.
+    /// Returns an error if a file cannot be loaded, the client certificate
+    /// and key do not match, or the client key is readable by others.
     pub fn new(
         roots: &Roots,
         client_cert: Option<&ClientCert>,
@@ -286,6 +293,9 @@ impl Connector {
             builder
                 .set_certificate_chain_file(cert_path)
                 .with_context(|| format!("loading client certificate {}", cert.display()))?;
+            // as for the server key above
+            check_secret_file(key, SecretAccess::OwnerAndGroup)
+                .context("checking the client key's permissions")?;
             builder
                 .set_private_key_file(key_path, SslFiletype::PEM)
                 .with_context(|| format!("loading client key {}", key.display()))?;
@@ -379,6 +389,7 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 mod tests {
     use super::*;
     use openssl::x509::{X509StoreContext, store::X509StoreRef};
+    use std::os::unix::fs::PermissionsExt;
 
     type Identity = (X509, openssl::pkey::PKey<openssl::pkey::Private>);
 
@@ -445,6 +456,8 @@ mod tests {
             identity.1.private_key_to_pem_pkcs8().unwrap(),
         )
         .unwrap();
+        // the acceptor refuses a key others can read
+        std::fs::set_permissions(&server_cert.key, std::fs::Permissions::from_mode(0o600)).unwrap();
         server_cert
     }
 
@@ -648,6 +661,8 @@ mod tests {
         let combined = dir.path().join("combined.pem");
         let key_pem = leaf.1.private_key_to_pem_pkcs8().unwrap();
         std::fs::write(&combined, [&leaf_pem[..], &ca_pem, &key_pem].concat()).unwrap();
+        // it holds the key, so it is checked like one
+        std::fs::set_permissions(&combined, std::fs::Permissions::from_mode(0o600)).unwrap();
         // without trust settings, a TRUSTED CERTIFICATE has the plain encoding
         let trusted_pem = String::from_utf8(leaf_pem)
             .unwrap()
@@ -754,6 +769,9 @@ mod tests {
                 client.1.private_key_to_pem_pkcs8().unwrap(),
             )
             .unwrap();
+            // the connector refuses a key others can read
+            std::fs::set_permissions(&client_cert.key, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
 
             let mut acceptor = SslAcceptor::mozilla_modern_v5(SslMethod::tls_server()).unwrap();
             acceptor.set_certificate(&server.0).unwrap();
@@ -797,5 +815,36 @@ mod tests {
             format!("{err:#}").contains("no PEM certificate"),
             "unexpected error: {err:#}"
         );
+    }
+
+    #[test]
+    fn a_key_the_world_can_read_is_refused_but_a_group_may_share_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let server_cert = write_server_cert(dir.path(), "leaf", &identity("leaf", None));
+        std::fs::set_permissions(&server_cert.key, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let err = Acceptor::new(std::slice::from_ref(&server_cert), false)
+            .err()
+            .expect("the server must refuse a 0644 key");
+        assert!(format!("{err:#}").contains("0644"), "{err:#}");
+
+        let client_cert = ClientCert {
+            cert: server_cert.cert.clone(),
+            key: server_cert.key.clone(),
+        };
+        let err = Connector::new(&Roots::System, Some(&client_cert), None)
+            .err()
+            .expect("the client must refuse a 0644 key");
+        assert!(format!("{err:#}").contains("0644"), "{err:#}");
+
+        // a root-owned key shared with a group is the common layout
+        for mode in [0o640, 0o600] {
+            std::fs::set_permissions(&server_cert.key, std::fs::Permissions::from_mode(mode))
+                .unwrap();
+            Acceptor::new(std::slice::from_ref(&server_cert), false)
+                .unwrap_or_else(|e| panic!("a 0{mode:o} key must load: {e:#}"));
+            Connector::new(&Roots::System, Some(&client_cert), None)
+                .unwrap_or_else(|e| panic!("a 0{mode:o} key must load: {e:#}"));
+        }
     }
 }

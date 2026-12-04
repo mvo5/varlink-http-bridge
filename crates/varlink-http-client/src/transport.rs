@@ -697,8 +697,12 @@ mod pin_tests {
         for reject in [true, false] {
             let dir = tempfile::tempdir().unwrap();
             let write = |name: &str, pem: &str| {
+                use std::os::unix::fs::PermissionsExt;
+
                 let path = dir.path().join(name);
                 std::fs::write(&path, pem).unwrap();
+                // the acceptor and connector refuse a key others can read
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
                 path
             };
             let server = identity("srv", None, false);
