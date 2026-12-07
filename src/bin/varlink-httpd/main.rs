@@ -941,7 +941,7 @@ async fn auth_middleware(
     for authenticator in state.authenticators.iter() {
         match authenticator.check_request(&auth_request) {
             Ok(()) => {
-                debug!(
+                info!(
                     "auth: accepted {} {}",
                     auth_request.method, auth_request.path
                 );

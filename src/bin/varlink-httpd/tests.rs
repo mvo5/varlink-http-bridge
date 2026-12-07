@@ -3360,6 +3360,26 @@ mod sshauth_tests {
     }
 
     #[tokio::test]
+    async fn test_auth_accepted_is_logged_at_info() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        init_test_logger();
+        let app = make_auth_test_router(vec![Box::new(crate::AllowAllAuthenticator {
+            reason: "test",
+        })]);
+        let request = Request::get("/accepted").body(Body::empty()).unwrap();
+        app.oneshot(request).await.unwrap();
+        let messages = TEST_LOG_MESSAGES.lock().unwrap();
+        assert!(
+            messages
+                .iter()
+                .any(|m| m == "[INFO] auth: accepted GET /accepted")
+        );
+    }
+
+    #[tokio::test]
     async fn test_auth_rejected_log_is_rate_limited() {
         use axum::body::Body;
         use axum::http::Request;
