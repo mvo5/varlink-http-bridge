@@ -180,6 +180,36 @@ enum Tofu {
     Recorded(KnownHost),
 }
 
+/// What the certificate of a server proves about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Proof {
+    /// A CA we trust signed it for the name we connected to, e.g. a server
+    /// with a certificate from a public CA that is reached by its hostname.
+    SignedForThisName,
+    /// A CA we trust signed it, but there was no name to check it against,
+    /// e.g. any server on vsock, where there are no hostnames.
+    SignedForSomeName,
+    /// It signed itself, so only its key can tell who the server is, e.g.
+    /// the certificate that `varlink-httpd` generates by default.
+    SelfSigned,
+    /// Nothing, e.g. a CA we do not know signed it, it is expired or it is
+    /// for another name.
+    Untrusted,
+}
+
+impl Proof {
+    /// Returns what the TLS library found for `cert`: `chain_ok` is its
+    /// verdict, which covers the name of the server only with `name_checked`.
+    fn from_tls(cert: &Certificate, chain_ok: bool, name_checked: bool) -> Self {
+        match (chain_ok, name_checked) {
+            (true, true) => Self::SignedForThisName,
+            (true, false) => Self::SignedForSomeName,
+            (false, _) if cert.is_self_signed() => Self::SelfSigned,
+            (false, _) => Self::Untrusted,
+        }
+    }
+}
+
 /// Whether the server key is `pin`, with or without the `sha256//` prefix;
 /// `mismatch` is the refusal otherwise.
 fn pin_matches(cert: &Certificate, pin: &str, mismatch: &'static str) -> Result<(), &'static str> {
@@ -196,34 +226,34 @@ fn pin_matches(cert: &Certificate, pin: &str, mismatch: &'static str) -> Result<
 /// Decide whether the server's certificate is acceptable.
 ///
 /// A pinned key decides alone. Otherwise PKI is the real signal, so a
-/// validated certificate is always accepted, and `known-hosts` only governs
-/// the certificates nothing vouches for. Accepting early is also what lets a
-/// [`KnownHost::TrustAuthority`] peer rotate its key: the new certificate
-/// validates and never reaches the rules below.
+/// certificate with a `proof` that `trust` goes by is always accepted, and
+/// `known-hosts` only governs the certificates nothing vouches for. Accepting
+/// early is also what lets a [`KnownHost::TrustAuthority`] peer rotate its
+/// key: the new certificate validates and never reaches the rules below.
 ///
 /// The refusal reason is a message, not an error, because [`tls::Verify`]
 /// can only answer yes or no and stores it for the caller.
 fn verify_server_cert(
     cert: &Certificate,
-    chain_ok: bool,
+    proof: Proof,
     trust: &ServerTrust,
     tofu: &Tofu,
 ) -> Result<(), &'static str> {
     match trust {
-        // Before chain_ok: a certificate some CA vouches for is still not
+        // Before the proof: a certificate some CA vouches for is still not
         // the pinned server unless it carries the pinned key.
         ServerTrust::Pin(pin) => {
             return pin_matches(cert, pin, "the server key does not match the pinned one");
         }
         // A stale known-hosts pin is left alone; it still catches a later
         // downgrade.
-        _ if chain_ok => return Ok(()),
+        _ if trust.vouched_by(proof) => return Ok(()),
         ServerTrust::Ca(_) => {
             return Err("certificate does not validate against the configured server-ca-file");
         }
         ServerTrust::SystemCas => {}
     }
-    if !cert.is_self_signed() {
+    if proof != Proof::SelfSigned {
         return Err("certificate does not validate against trust authority");
     }
 
@@ -264,6 +294,20 @@ pub enum ServerTrust {
     Pin(String),
 }
 
+impl ServerTrust {
+    /// Returns whether `proof` is enough to know who the server is.
+    fn vouched_by(&self, proof: Proof) -> bool {
+        match (self, proof) {
+            // a pin is about the key, whoever signed the certificate
+            (Self::Pin(_), _) | (_, Proof::SelfSigned | Proof::Untrusted) => false,
+            (
+                Self::Ca(_) | Self::SystemCas,
+                Proof::SignedForSomeName | Proof::SignedForThisName,
+            ) => true,
+        }
+    }
+}
+
 /// How a bridge is reached: TCP or vsock, and for TLS how the server is
 /// trusted and who the client is.
 #[derive(Debug, Clone, Default)]
@@ -301,6 +345,7 @@ impl Transport {
     fn tls_connector(
         &self,
         tofu: Tofu,
+        verify_hostname: bool,
         refusal: Arc<OnceLock<&'static str>>,
     ) -> Result<tls::Connector> {
         let roots = match &self.server_trust {
@@ -309,7 +354,8 @@ impl Transport {
         };
         let trust = self.server_trust.clone();
         let verify: tls::Verify = Arc::new(move |cert, chain_ok| {
-            match verify_server_cert(cert, chain_ok, &trust, &tofu) {
+            let proof = Proof::from_tls(cert, chain_ok, verify_hostname);
+            match verify_server_cert(cert, proof, &trust, &tofu) {
                 Ok(()) => true,
                 Err(why) => {
                     // The callback can only answer yes or no, so the reason
@@ -347,7 +393,7 @@ impl Transport {
         let first_contact = matches!(tofu, Tofu::FirstContact);
 
         let refusal = Arc::new(OnceLock::new());
-        let connector = self.tls_connector(tofu, Arc::clone(&refusal))?;
+        let connector = self.tls_connector(tofu, verify_hostname, Arc::clone(&refusal))?;
         // The hostname check stays on so CA-issued certificates are still
         // name-checked; self-signed ones fail here too, which
         // verify_server_cert tolerates.
@@ -782,6 +828,33 @@ mod pin_tests {
         }
     }
 
+    /// What `cert` proves when the TLS library does not vouch for it.
+    fn unvalidated(cert: &Certificate) -> Proof {
+        Proof::from_tls(cert, false, true)
+    }
+
+    #[test]
+    fn the_proof_says_who_signed_and_for_which_name() {
+        let ca = identity("ca", None, true);
+        let leaf = identity("leaf", Some(&ca), false);
+        for (cert, chain_ok, name_checked, expected) in [
+            (&leaf.cert, true, true, Proof::SignedForThisName),
+            (&leaf.cert, true, false, Proof::SignedForSomeName),
+            (&leaf.cert, false, true, Proof::Untrusted),
+            (&leaf.cert, false, false, Proof::Untrusted),
+            (&ca.cert, false, true, Proof::SelfSigned),
+            (&ca.cert, false, false, Proof::SelfSigned),
+            // in the trust store, so the CA part is what counts
+            (&ca.cert, true, true, Proof::SignedForThisName),
+        ] {
+            assert_eq!(
+                Proof::from_tls(cert, chain_ok, name_checked),
+                expected,
+                "chain_ok={chain_ok} name_checked={name_checked}"
+            );
+        }
+    }
+
     fn self_signed_pin() -> (Identity, String) {
         let id = identity("leaf", None, false);
         let pin = id.cert.public_key_pin().unwrap();
@@ -793,7 +866,15 @@ mod pin_tests {
         let (id, _) = self_signed_pin();
         // a deliberately wrong recorded key must not veto the CA
         let wrong = Tofu::Recorded(KnownHost::Pin("AAAA=".to_string()));
-        assert!(verify_server_cert(&id.cert, true, &ServerTrust::SystemCas, &wrong).is_ok());
+        assert!(
+            verify_server_cert(
+                &id.cert,
+                Proof::SignedForThisName,
+                &ServerTrust::SystemCas,
+                &wrong
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -801,7 +882,13 @@ mod pin_tests {
         let ca = identity("ca", None, true);
         let leaf = identity("leaf", Some(&ca), false);
         let pin = Tofu::Recorded(KnownHost::Pin(leaf.cert.public_key_pin().unwrap()));
-        let err = verify_server_cert(&leaf.cert, false, &ServerTrust::SystemCas, &pin).unwrap_err();
+        let err = verify_server_cert(
+            &leaf.cert,
+            unvalidated(&leaf.cert),
+            &ServerTrust::SystemCas,
+            &pin,
+        )
+        .unwrap_err();
         assert!(err.contains("does not validate"), "{err}");
     }
 
@@ -810,11 +897,19 @@ mod pin_tests {
         let (id, pin) = self_signed_pin();
         let system = ServerTrust::SystemCas;
         // first contact, Transport::handshake records afterwards
-        assert!(verify_server_cert(&id.cert, false, &system, &Tofu::FirstContact).is_ok());
+        assert!(
+            verify_server_cert(
+                &id.cert,
+                unvalidated(&id.cert),
+                &system,
+                &Tofu::FirstContact
+            )
+            .is_ok()
+        );
         let recorded = Tofu::Recorded(KnownHost::Pin(pin));
-        assert!(verify_server_cert(&id.cert, false, &system, &recorded).is_ok());
+        assert!(verify_server_cert(&id.cert, unvalidated(&id.cert), &system, &recorded).is_ok());
         let wrong = Tofu::Recorded(KnownHost::Pin("AAAA=".to_string()));
-        let err = verify_server_cert(&id.cert, false, &system, &wrong).unwrap_err();
+        let err = verify_server_cert(&id.cert, unvalidated(&id.cert), &system, &wrong).unwrap_err();
         assert!(err.contains("does not match"), "{err}");
     }
 
@@ -825,16 +920,19 @@ mod pin_tests {
         let (id, pin) = self_signed_pin();
         // as varlink-httpd prints it, and bare
         let printed = ServerTrust::Pin(format!("sha256//{pin}"));
-        assert!(verify_server_cert(&id.cert, false, &printed, &Tofu::Off).is_ok());
+        assert!(verify_server_cert(&id.cert, unvalidated(&id.cert), &printed, &Tofu::Off).is_ok());
         let pinned = ServerTrust::Pin(pin);
-        assert!(verify_server_cert(&id.cert, false, &pinned, &Tofu::Off).is_ok());
+        assert!(verify_server_cert(&id.cert, unvalidated(&id.cert), &pinned, &Tofu::Off).is_ok());
 
         let ca = identity("ca", None, true);
         let leaf = identity("leaf", Some(&ca), false);
         let leaf_pin = ServerTrust::Pin(leaf.cert.public_key_pin().unwrap());
-        assert!(verify_server_cert(&leaf.cert, false, &leaf_pin, &Tofu::Off).is_ok());
+        assert!(
+            verify_server_cert(&leaf.cert, unvalidated(&leaf.cert), &leaf_pin, &Tofu::Off).is_ok()
+        );
 
-        let err = verify_server_cert(&leaf.cert, false, &pinned, &Tofu::Off).unwrap_err();
+        let err = verify_server_cert(&leaf.cert, unvalidated(&leaf.cert), &pinned, &Tofu::Off)
+            .unwrap_err();
         assert!(err.contains("pinned"), "{err}");
     }
 
@@ -845,17 +943,25 @@ mod pin_tests {
         let (id, pin) = self_signed_pin();
         let (other, _) = self_signed_pin();
         let pinned = ServerTrust::Pin(pin);
-        let err = verify_server_cert(&other.cert, true, &pinned, &Tofu::Off).unwrap_err();
+        let err = verify_server_cert(&other.cert, Proof::SignedForThisName, &pinned, &Tofu::Off)
+            .unwrap_err();
         assert!(err.contains("pinned"), "{err}");
-        assert!(verify_server_cert(&id.cert, true, &pinned, &Tofu::Off).is_ok());
+        assert!(
+            verify_server_cert(&id.cert, Proof::SignedForThisName, &pinned, &Tofu::Off).is_ok()
+        );
     }
 
     /// Without a `known-hosts` file there is no first contact to trust.
     #[test]
     fn without_known_hosts_a_self_signed_server_is_refused() {
         let (id, _) = self_signed_pin();
-        let err =
-            verify_server_cert(&id.cert, false, &ServerTrust::SystemCas, &Tofu::Off).unwrap_err();
+        let err = verify_server_cert(
+            &id.cert,
+            unvalidated(&id.cert),
+            &ServerTrust::SystemCas,
+            &Tofu::Off,
+        )
+        .unwrap_err();
         assert!(err.contains("known-hosts"), "{err}");
     }
 
@@ -866,8 +972,13 @@ mod pin_tests {
     fn a_ca_backed_peer_refuses_a_later_self_signed_certificate() {
         let (id, _) = self_signed_pin();
         let ca_backed = Tofu::Recorded(KnownHost::TrustAuthority);
-        let err =
-            verify_server_cert(&id.cert, false, &ServerTrust::SystemCas, &ca_backed).unwrap_err();
+        let err = verify_server_cert(
+            &id.cert,
+            unvalidated(&id.cert),
+            &ServerTrust::SystemCas,
+            &ca_backed,
+        )
+        .unwrap_err();
         assert!(err.contains("Refusing the downgrade"), "{err}");
     }
 
@@ -881,7 +992,13 @@ mod pin_tests {
             let leaf = identity(cn, Some(&ca), false);
             let ca_backed = Tofu::Recorded(KnownHost::TrustAuthority);
             assert!(
-                verify_server_cert(&leaf.cert, true, &ServerTrust::SystemCas, &ca_backed).is_ok(),
+                verify_server_cert(
+                    &leaf.cert,
+                    Proof::SignedForThisName,
+                    &ServerTrust::SystemCas,
+                    &ca_backed
+                )
+                .is_ok(),
                 "{cn} must be accepted"
             );
         }
@@ -891,7 +1008,8 @@ mod pin_tests {
     fn a_configured_ca_disables_first_contact_trust() {
         let (id, _) = self_signed_pin();
         let ca = ServerTrust::Ca("/etc/varlinkctl-http/server-ca-file".into());
-        let err = verify_server_cert(&id.cert, false, &ca, &Tofu::FirstContact).unwrap_err();
+        let err = verify_server_cert(&id.cert, unvalidated(&id.cert), &ca, &Tofu::FirstContact)
+            .unwrap_err();
         assert!(err.contains("server-ca-file"), "{err}");
     }
 }
