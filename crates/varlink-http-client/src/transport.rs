@@ -253,8 +253,17 @@ fn verify_server_cert(
         }
         ServerTrust::SystemCas => {}
     }
-    if proof != Proof::SelfSigned {
-        return Err("certificate does not validate against trust authority");
+    match proof {
+        Proof::SelfSigned => {}
+        Proof::SignedForSomeName => {
+            return Err(
+                "certificate validates against the system CAs, but they vouch for a \
+                 name and this server has none. Use a server-ca-file.",
+            );
+        }
+        Proof::SignedForThisName | Proof::Untrusted => {
+            return Err("certificate does not validate against trust authority");
+        }
     }
 
     match tofu {
@@ -298,12 +307,14 @@ impl ServerTrust {
     /// Returns whether `proof` is enough to know who the server is.
     fn vouched_by(&self, proof: Proof) -> bool {
         match (self, proof) {
-            // a pin is about the key, whoever signed the certificate
-            (Self::Pin(_), _) | (_, Proof::SelfSigned | Proof::Untrusted) => false,
-            (
-                Self::Ca(_) | Self::SystemCas,
-                Proof::SignedForSomeName | Proof::SignedForThisName,
-            ) => true,
+            // whoever set up the CA decides which servers it signs
+            (Self::Ca(_), Proof::SignedForSomeName | Proof::SignedForThisName)
+            | (Self::SystemCas, Proof::SignedForThisName) => true,
+            // a public CA signs for anybody, only the name tells them
+            // apart, and a pin is about the key, whoever signed
+            (Self::SystemCas, Proof::SignedForSomeName)
+            | (Self::Pin(_), _)
+            | (_, Proof::SelfSigned | Proof::Untrusted) => false,
         }
     }
 }
@@ -374,7 +385,8 @@ impl Transport {
     /// unique per endpoint (`host:port`, or `vsock:CID:PORT`).
     ///
     /// `verify_hostname=false` is for vsock where there is no hostname; the
-    /// peer certificate is still verified against the CA chain.
+    /// peer certificate is still verified against the CA chain, which then
+    /// only counts for a `server-ca-file`.
     async fn handshake<S: AsyncStream + 'static>(
         &self,
         peer: &str,
@@ -411,7 +423,8 @@ impl Transport {
             && let Some(known_hosts) = &self.known_hosts
             && let Some(cert) = tls::peer_certificate(&tls_stream)
         {
-            let observed = if validated {
+            let proof = Proof::from_tls(&cert, validated, verify_hostname);
+            let observed = if self.server_trust.vouched_by(proof) {
                 KnownHost::TrustAuthority
             } else {
                 KnownHost::Pin(cert.public_key_pin()?)
@@ -1001,6 +1014,68 @@ mod pin_tests {
                 .is_ok(),
                 "{cn} must be accepted"
             );
+        }
+    }
+
+    /// On vsock there is no name to check, so a certificate from a public CA
+    /// could be anybody's and must not get past the recorded key.
+    #[test]
+    fn without_a_name_the_system_cas_do_not_beat_a_recorded_key() {
+        let ca = identity("ca", None, true);
+        let leaf = identity("leaf", Some(&ca), false);
+        let anybody = Proof::SignedForSomeName;
+        let system = ServerTrust::SystemCas;
+        for tofu in [
+            Tofu::Off,
+            Tofu::FirstContact,
+            Tofu::Recorded(KnownHost::Pin("AAAA=".to_string())),
+            Tofu::Recorded(KnownHost::TrustAuthority),
+        ] {
+            let err = verify_server_cert(&leaf.cert, anybody, &system, &tofu).unwrap_err();
+            assert!(err.contains("this server has none"), "{tofu:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn without_a_name_a_self_signed_server_is_still_pinned() {
+        let (id, pin) = self_signed_pin();
+        let proof = Proof::from_tls(&id.cert, false, false);
+        let system = ServerTrust::SystemCas;
+        assert!(verify_server_cert(&id.cert, proof, &system, &Tofu::FirstContact).is_ok());
+        let recorded = Tofu::Recorded(KnownHost::Pin(pin));
+        assert!(verify_server_cert(&id.cert, proof, &system, &recorded).is_ok());
+        let wrong = Tofu::Recorded(KnownHost::Pin("AAAA=".to_string()));
+        let err = verify_server_cert(&id.cert, proof, &system, &wrong).unwrap_err();
+        assert!(err.contains("recorded in known-hosts"), "{err}");
+    }
+
+    #[test]
+    fn without_a_name_a_configured_ca_still_vouches() {
+        let ca = identity("ca", None, true);
+        let leaf = identity("leaf", Some(&ca), false);
+        let configured = ServerTrust::Ca("/etc/varlinkctl-http/server-ca-file".into());
+        let proof = Proof::SignedForSomeName;
+        assert!(verify_server_cert(&leaf.cert, proof, &configured, &Tofu::Off).is_ok());
+    }
+
+    #[test]
+    fn only_a_name_or_a_configured_ca_makes_a_signature_count() {
+        let ca = ServerTrust::Ca("/etc/varlinkctl-http/server-ca-file".into());
+        let pin = ServerTrust::Pin("AAAA=".to_string());
+        let system = ServerTrust::SystemCas;
+        for (trust, proof, expected) in [
+            (&system, Proof::SignedForThisName, true),
+            (&system, Proof::SignedForSomeName, false),
+            (&system, Proof::SelfSigned, false),
+            (&system, Proof::Untrusted, false),
+            (&ca, Proof::SignedForThisName, true),
+            (&ca, Proof::SignedForSomeName, true),
+            (&ca, Proof::SelfSigned, false),
+            (&ca, Proof::Untrusted, false),
+            (&pin, Proof::SignedForThisName, false),
+            (&pin, Proof::SignedForSomeName, false),
+        ] {
+            assert_eq!(trust.vouched_by(proof), expected, "{trust:?} {proof:?}");
         }
     }
 

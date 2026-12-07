@@ -466,7 +466,14 @@ is the exclusive trust anchor and system CAs are no longer consulted.
 A certificate that validates against the configured CA is accepted as-is;
 a self-signed one is pinned in `known-hosts` instead, learned on first
 contact and refused if it later changes. The peer is `host:port`, or
-`vsock:CID:PORT` for vsock. For mTLS, drop the client cert
+`vsock:CID:PORT` for vsock.
+
+A vsock server has no name that its certificate could be checked
+against. A certificate from one of the system CAs says nothing about
+who it is then, anybody can get one, so on vsock only a
+`server-ca-file` or the key in `known-hosts` is trusted.
+
+For mTLS, drop the client cert
 and key into the config directory:
 
 ```console
