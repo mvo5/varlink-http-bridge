@@ -31,9 +31,25 @@ fn config_dirs() -> Vec<PathBuf> {
     .collect()
 }
 
-/// First [`config_dirs`] entry that exists.
-pub(crate) fn config_dir() -> Option<PathBuf> {
-    config_dirs().into_iter().find(|d| d.is_dir())
+/// Returns the first `name` found in `dirs`.
+fn find_config_file(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+    dirs.iter().map(|d| d.join(name)).find(|p| p.exists())
+}
+
+/// Returns the first `name` found in the [`config_dirs`].
+pub(crate) fn config_file(name: &str) -> Option<PathBuf> {
+    find_config_file(&config_dirs(), name)
+}
+
+/// Returns the client certificate of the first directory in `dirs` that
+/// has one, with the key from the same directory.
+fn find_client_cert(dirs: &[PathBuf]) -> Option<ClientCert> {
+    dirs.iter().find_map(|dir| {
+        let dir = std::slice::from_ref(dir);
+        let cert = find_config_file(dir, "client-cert-file")?;
+        let key = find_config_file(dir, "client-key-file")?;
+        Some(ClientCert { cert, key })
+    })
 }
 
 /// What `known-hosts` records about a peer.
@@ -278,21 +294,17 @@ pub(crate) struct Transport {
 }
 
 impl Transport {
-    /// The settings from `varlinkctl-http`'s config dir: `server-ca-file`,
+    /// The settings from `varlinkctl-http`'s config dirs: `server-ca-file`,
     /// `client-cert-file` with `client-key-file`, and `known-hosts`, each
     /// used if present.
     pub(crate) fn from_env() -> Self {
-        let dir = config_dir();
-        let file = |name: &str| dir.as_ref().map(|d| d.join(name)).filter(|p| p.exists());
-        let server_trust = file("server-ca-file").map_or(ServerTrust::SystemCas, ServerTrust::Ca);
-        let client_cert = match (file("client-cert-file"), file("client-key-file")) {
-            (Some(cert), Some(key)) => Some(ClientCert { cert, key }),
-            _ => None,
-        };
+        let dirs = config_dirs();
+        let server_trust = find_config_file(&dirs, "server-ca-file")
+            .map_or(ServerTrust::SystemCas, ServerTrust::Ca);
         Self {
             server_trust,
             known_hosts: known_hosts_path(),
-            client_cert,
+            client_cert: find_client_cert(&dirs),
         }
     }
 
@@ -899,6 +911,50 @@ mod pin_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn config_dirs_with(files: &[&[&str]]) -> (tempfile::TempDir, Vec<PathBuf>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = (0..files.len())
+            .map(|i| tmp.path().join(i.to_string()))
+            .collect::<Vec<_>>();
+        for (dir, names) in dirs.iter().zip(files) {
+            std::fs::create_dir(dir).unwrap();
+            for name in *names {
+                std::fs::write(dir.join(name), "").unwrap();
+            }
+        }
+        (tmp, dirs)
+    }
+
+    #[test]
+    fn test_find_config_file_looks_past_a_dir_without_the_file() {
+        let (_tmp, dirs) = config_dirs_with(&[&["known-hosts"], &["server-ca-file"]]);
+        assert_eq!(
+            find_config_file(&dirs, "server-ca-file"),
+            Some(dirs[1].join("server-ca-file"))
+        );
+        assert_eq!(find_config_file(&dirs, "api-key"), None);
+    }
+
+    #[test]
+    fn test_find_config_file_prefers_the_earlier_dir() {
+        let (_tmp, dirs) = config_dirs_with(&[&["server-ca-file"], &["server-ca-file"]]);
+        assert_eq!(
+            find_config_file(&dirs, "server-ca-file"),
+            Some(dirs[0].join("server-ca-file"))
+        );
+    }
+
+    #[test]
+    fn test_find_client_cert_takes_cert_and_key_from_one_dir() {
+        let (_tmp, dirs) = config_dirs_with(&[
+            &["client-key-file"],
+            &["client-cert-file", "client-key-file"],
+        ]);
+        let found = find_client_cert(&dirs).unwrap();
+        assert_eq!(found.cert, dirs[1].join("client-cert-file"));
+        assert_eq!(found.key, dirs[1].join("client-key-file"));
+    }
 
     #[test]
     fn test_parse_vsock_url_cid_and_port() {
