@@ -42,7 +42,7 @@ fn api_key() -> Result<Option<String>> {
             return Ok(Some(key.to_string()));
         }
     }
-    let Some(path) = crate::config_file(API_KEY_FILE) else {
+    let Some(path) = crate::config_file(API_KEY_FILE)? else {
         return Ok(None);
     };
     let key = key_from_file(&path)?;

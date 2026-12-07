@@ -4,6 +4,7 @@
 //! configuration, then the WebSocket upgrade that an auth method (see
 //! `client_auth`) adds its headers to.
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -31,25 +32,45 @@ fn config_dirs() -> Vec<PathBuf> {
     .collect()
 }
 
-/// Returns the first `name` found in `dirs`.
-fn find_config_file(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
-    dirs.iter().map(|d| d.join(name)).find(|p| p.exists())
+/// Returns the first `name` found in `dirs`, a dangling symlink included.
+///
+/// # Errors
+/// Returns an error if it cannot tell whether a file is there.
+fn find_config_file(dirs: &[PathBuf], name: &str) -> Result<Option<PathBuf>> {
+    for dir in dirs {
+        let path = dir.join(name);
+        match path.symlink_metadata() {
+            Ok(_) => return Ok(Some(path)),
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            Err(e) => return Err(e).with_context(|| format!("checking {}", path.display())),
+        }
+    }
+    Ok(None)
 }
 
 /// Returns the first `name` found in the [`config_dirs`].
-pub(crate) fn config_file(name: &str) -> Option<PathBuf> {
+///
+/// # Errors
+/// Returns an error if it cannot tell whether a file is there.
+pub(crate) fn config_file(name: &str) -> Result<Option<PathBuf>> {
     find_config_file(&config_dirs(), name)
 }
 
 /// Returns the client certificate of the first directory in `dirs` that
 /// has one, with the key from the same directory.
-fn find_client_cert(dirs: &[PathBuf]) -> Option<ClientCert> {
-    dirs.iter().find_map(|dir| {
+///
+/// # Errors
+/// Returns an error if it cannot tell whether a file is there.
+fn find_client_cert(dirs: &[PathBuf]) -> Result<Option<ClientCert>> {
+    for dir in dirs {
         let dir = std::slice::from_ref(dir);
         let cert = find_config_file(dir, "client-cert-file")?;
         let key = find_config_file(dir, "client-key-file")?;
-        Some(ClientCert { cert, key })
-    })
+        if let (Some(cert), Some(key)) = (cert, key) {
+            return Ok(Some(ClientCert { cert, key }));
+        }
+    }
+    Ok(None)
 }
 
 /// What `known-hosts` records about a peer.
@@ -297,15 +318,18 @@ impl Transport {
     /// The settings from `varlinkctl-http`'s config dirs: `server-ca-file`,
     /// `client-cert-file` with `client-key-file`, and `known-hosts`, each
     /// used if present.
-    pub(crate) fn from_env() -> Self {
+    ///
+    /// # Errors
+    /// Returns an error if it cannot tell whether a file is there.
+    pub(crate) fn from_env() -> Result<Self> {
         let dirs = config_dirs();
-        let server_trust = find_config_file(&dirs, "server-ca-file")
+        let server_trust = find_config_file(&dirs, "server-ca-file")?
             .map_or(ServerTrust::SystemCas, ServerTrust::Ca);
-        Self {
+        Ok(Self {
             server_trust,
             known_hosts: known_hosts_path(),
-            client_cert: find_client_cert(&dirs),
-        }
+            client_cert: find_client_cert(&dirs)?,
+        })
     }
 
     /// Returns a TLS connector for this transport. If the server certificate is
@@ -930,19 +954,53 @@ mod tests {
     fn test_find_config_file_looks_past_a_dir_without_the_file() {
         let (_tmp, dirs) = config_dirs_with(&[&["known-hosts"], &["server-ca-file"]]);
         assert_eq!(
-            find_config_file(&dirs, "server-ca-file"),
+            find_config_file(&dirs, "server-ca-file").unwrap(),
             Some(dirs[1].join("server-ca-file"))
         );
-        assert_eq!(find_config_file(&dirs, "api-key"), None);
+        assert_eq!(find_config_file(&dirs, "api-key").unwrap(), None);
     }
 
     #[test]
     fn test_find_config_file_prefers_the_earlier_dir() {
         let (_tmp, dirs) = config_dirs_with(&[&["server-ca-file"], &["server-ca-file"]]);
         assert_eq!(
-            find_config_file(&dirs, "server-ca-file"),
+            find_config_file(&dirs, "server-ca-file").unwrap(),
             Some(dirs[0].join("server-ca-file"))
         );
+    }
+
+    #[test]
+    fn test_find_config_file_finds_a_dangling_symlink() {
+        let (_tmp, dirs) = config_dirs_with(&[&[], &["server-ca-file"]]);
+        let dangling = dirs[0].join("server-ca-file");
+        std::os::unix::fs::symlink("gone", &dangling).unwrap();
+        assert_eq!(
+            find_config_file(&dirs, "server-ca-file").unwrap(),
+            Some(dangling)
+        );
+    }
+
+    #[test]
+    fn test_find_config_file_skips_a_dir_that_is_a_file() {
+        let (_tmp, mut dirs) = config_dirs_with(&[&["not-a-dir"], &["server-ca-file"]]);
+        dirs[0].push("not-a-dir");
+        assert_eq!(
+            find_config_file(&dirs, "server-ca-file").unwrap(),
+            Some(dirs[1].join("server-ca-file"))
+        );
+    }
+
+    #[test]
+    fn test_find_config_file_fails_when_it_cannot_look() {
+        let (_tmp, dirs) = config_dirs_with(&[&[], &["server-ca-file"]]);
+        // a symlink loop fails for root too, unlike a directory without x
+        std::os::unix::fs::symlink("server-ca-file", dirs[0].join("server-ca-file")).unwrap();
+        let looped = vec![dirs[0].join("server-ca-file"), dirs[1].clone()];
+        let err = format!(
+            "{:#}",
+            find_config_file(&looped, "server-ca-file").unwrap_err()
+        );
+        assert!(err.contains(&looped[0].display().to_string()), "{err}");
     }
 
     #[test]
@@ -951,7 +1009,7 @@ mod tests {
             &["client-key-file"],
             &["client-cert-file", "client-key-file"],
         ]);
-        let found = find_client_cert(&dirs).unwrap();
+        let found = find_client_cert(&dirs).unwrap().unwrap();
         assert_eq!(found.cert, dirs[1].join("client-cert-file"));
         assert_eq!(found.key, dirs[1].join("client-key-file"));
     }
