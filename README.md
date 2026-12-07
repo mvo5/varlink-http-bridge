@@ -461,7 +461,8 @@ one it finds:
 | `known-hosts`          | pinned server public keys, one line per peer |
 | `api-key`              | API key, for `--auth=api-key` servers; refused if world-readable |
 
-The client certificate and its key are taken from the same directory.
+The client certificate and its key are taken from the same directory,
+and one without the other is an error.
 
 Without a `server-ca-file` the system CAs are used. If present, it
 is the exclusive trust anchor and system CAs are no longer consulted.
