@@ -180,6 +180,36 @@ enum Tofu {
     Recorded(KnownHost),
 }
 
+/// The server a connection goes to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Peer {
+    /// A host on the network.
+    Host { name: String, port: u16 },
+    /// A VM on vsock, which has no name.
+    Vsock { cid: u32, port: u32 },
+}
+
+impl Peer {
+    /// Returns the name the certificate of the peer has to be for, if the
+    /// peer has a name.
+    fn name(&self) -> Option<&str> {
+        match self {
+            Self::Host { name, .. } => Some(name),
+            Self::Vsock { .. } => None,
+        }
+    }
+}
+
+/// The peer as `known-hosts` names it, `host:port` or `vsock:CID:PORT`.
+impl std::fmt::Display for Peer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Host { name, port } => write!(f, "{name}:{port}"),
+            Self::Vsock { cid, port } => write!(f, "vsock:{cid}:{port}"),
+        }
+    }
+}
+
 /// What the certificate of a server proves about it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Proof {
@@ -198,12 +228,13 @@ enum Proof {
 }
 
 impl Proof {
-    /// Returns what the TLS library found for `cert`: `chain_ok` is its
-    /// verdict, which covers the name of the server only with `name_checked`.
-    fn from_tls(cert: &Certificate, chain_ok: bool, name_checked: bool) -> Self {
-        match (chain_ok, name_checked) {
-            (true, true) => Self::SignedForThisName,
-            (true, false) => Self::SignedForSomeName,
+    /// Returns what the TLS library found for the `cert` of `peer`:
+    /// `chain_ok` is its verdict, which covers the name only if `peer` has
+    /// one.
+    fn from_tls(cert: &Certificate, chain_ok: bool, peer: &Peer) -> Self {
+        match (chain_ok, peer.name()) {
+            (true, Some(_)) => Self::SignedForThisName,
+            (true, None) => Self::SignedForSomeName,
             (false, _) if cert.is_self_signed() => Self::SelfSigned,
             (false, _) => Self::Untrusted,
         }
@@ -356,7 +387,7 @@ impl Transport {
     fn tls_connector(
         &self,
         tofu: Tofu,
-        verify_hostname: bool,
+        peer: Peer,
         refusal: Arc<OnceLock<&'static str>>,
     ) -> Result<tls::Connector> {
         let roots = match &self.server_trust {
@@ -365,7 +396,7 @@ impl Transport {
         };
         let trust = self.server_trust.clone();
         let verify: tls::Verify = Arc::new(move |cert, chain_ok| {
-            let proof = Proof::from_tls(cert, chain_ok, verify_hostname);
+            let proof = Proof::from_tls(cert, chain_ok, &peer);
             match verify_server_cert(cert, proof, &trust, &tofu) {
                 Ok(()) => true,
                 Err(why) => {
@@ -381,23 +412,19 @@ impl Transport {
 
     /// TLS-handshake `stream`, returning it with the RFC 9266 channel binding.
     ///
-    /// `peer` identifies the server in `known-hosts` and must be stable and
-    /// unique per endpoint (`host:port`, or `vsock:CID:PORT`).
-    ///
-    /// `verify_hostname=false` is for vsock where there is no hostname; the
-    /// peer certificate is still verified against the CA chain, which then
-    /// only counts for a `server-ca-file`.
+    /// `peer` is who `stream` is connected to. It identifies the server in
+    /// `known-hosts`, and if it has a name the certificate is checked for it.
+    /// Without a name the certificate is still verified against the CA
+    /// chain, which then only counts for a `server-ca-file`.
     async fn handshake<S: AsyncStream + 'static>(
         &self,
-        peer: &str,
-        domain: &str,
-        verify_hostname: bool,
+        peer: &Peer,
         stream: S,
         error_context: &'static str,
     ) -> Result<(BoxedStream, Option<TlsChannelBinding>)> {
         let tofu = match &self.known_hosts {
             None => Tofu::Off,
-            Some(path) => match lookup_known_host(path, peer)? {
+            Some(path) => match lookup_known_host(path, &peer.to_string())? {
                 None => Tofu::FirstContact,
                 Some(recorded) => Tofu::Recorded(recorded),
             },
@@ -405,12 +432,14 @@ impl Transport {
         let first_contact = matches!(tofu, Tofu::FirstContact);
 
         let refusal = Arc::new(OnceLock::new());
-        let connector = self.tls_connector(tofu, verify_hostname, Arc::clone(&refusal))?;
+        let connector = self.tls_connector(tofu, peer.clone(), Arc::clone(&refusal))?;
         // The hostname check stays on so CA-issued certificates are still
         // name-checked; self-signed ones fail here too, which
         // verify_server_cert tolerates.
+        // SNI wants some name, a peer without one is just "vsock"
+        let sni = peer.name().unwrap_or("vsock");
         let (tls_stream, validated) = connector
-            .connect(domain, verify_hostname, stream)
+            .connect(sni, peer.name().is_some(), stream)
             .await
             .map_err(|e| {
                 e.context(match refusal.get() {
@@ -423,13 +452,13 @@ impl Transport {
             && let Some(known_hosts) = &self.known_hosts
             && let Some(cert) = tls::peer_certificate(&tls_stream)
         {
-            let proof = Proof::from_tls(&cert, validated, verify_hostname);
+            let proof = Proof::from_tls(&cert, validated, peer);
             let observed = if self.server_trust.vouched_by(proof) {
                 KnownHost::TrustAuthority
             } else {
                 KnownHost::Pin(cert.public_key_pin()?)
             };
-            record_known_host(known_hosts, peer, &observed)
+            record_known_host(known_hosts, &peer.to_string(), &observed)
                 .with_context(|| format!("recording what {peer} presented"))?;
         }
 
@@ -450,9 +479,7 @@ impl Transport {
         if use_tls {
             let (stream, tls_channel_binding) = self
                 .handshake(
-                    &format!("vsock:{cid}:{port}"),
-                    "vsock",
-                    false,
+                    &Peer::Vsock { cid, port },
                     raw_stream,
                     "TLS handshake over vsock failed: check client cert if server requires mTLS",
                 )
@@ -494,11 +521,10 @@ impl Transport {
             .context("configure client socket")?;
 
         if use_tls {
+            let peer = Peer::Host { name: host, port };
             let (stream, tls_channel_binding) = self
                 .handshake(
-                    &format!("{host}:{port}"),
-                    &host,
-                    true,
+                    &peer,
                     tcp,
                     "TLS handshake failed: check client certificate if server requires mTLS",
                 )
@@ -843,27 +869,46 @@ mod pin_tests {
 
     /// What `cert` proves when the TLS library does not vouch for it.
     fn unvalidated(cert: &Certificate) -> Proof {
-        Proof::from_tls(cert, false, true)
+        Proof::from_tls(cert, false, &host())
+    }
+
+    fn host() -> Peer {
+        Peer::Host {
+            name: "srv".to_string(),
+            port: 1031,
+        }
+    }
+
+    fn vm() -> Peer {
+        Peer::Vsock { cid: 3, port: 1031 }
+    }
+
+    #[test]
+    fn a_peer_is_named_as_in_known_hosts() {
+        assert_eq!(host().to_string(), "srv:1031");
+        assert_eq!(host().name(), Some("srv"));
+        assert_eq!(vm().to_string(), "vsock:3:1031");
+        assert_eq!(vm().name(), None);
     }
 
     #[test]
     fn the_proof_says_who_signed_and_for_which_name() {
         let ca = identity("ca", None, true);
         let leaf = identity("leaf", Some(&ca), false);
-        for (cert, chain_ok, name_checked, expected) in [
-            (&leaf.cert, true, true, Proof::SignedForThisName),
-            (&leaf.cert, true, false, Proof::SignedForSomeName),
-            (&leaf.cert, false, true, Proof::Untrusted),
-            (&leaf.cert, false, false, Proof::Untrusted),
-            (&ca.cert, false, true, Proof::SelfSigned),
-            (&ca.cert, false, false, Proof::SelfSigned),
+        for (cert, chain_ok, peer, expected) in [
+            (&leaf.cert, true, host(), Proof::SignedForThisName),
+            (&leaf.cert, true, vm(), Proof::SignedForSomeName),
+            (&leaf.cert, false, host(), Proof::Untrusted),
+            (&leaf.cert, false, vm(), Proof::Untrusted),
+            (&ca.cert, false, host(), Proof::SelfSigned),
+            (&ca.cert, false, vm(), Proof::SelfSigned),
             // in the trust store, so the CA part is what counts
-            (&ca.cert, true, true, Proof::SignedForThisName),
+            (&ca.cert, true, host(), Proof::SignedForThisName),
         ] {
             assert_eq!(
-                Proof::from_tls(cert, chain_ok, name_checked),
+                Proof::from_tls(cert, chain_ok, &peer),
                 expected,
-                "chain_ok={chain_ok} name_checked={name_checked}"
+                "chain_ok={chain_ok} {peer}"
             );
         }
     }
@@ -1039,7 +1084,7 @@ mod pin_tests {
     #[test]
     fn without_a_name_a_self_signed_server_is_still_pinned() {
         let (id, pin) = self_signed_pin();
-        let proof = Proof::from_tls(&id.cert, false, false);
+        let proof = Proof::from_tls(&id.cert, false, &vm());
         let system = ServerTrust::SystemCas;
         assert!(verify_server_cert(&id.cert, proof, &system, &Tofu::FirstContact).is_ok());
         let recorded = Tofu::Recorded(KnownHost::Pin(pin));
