@@ -1096,10 +1096,7 @@ async fn test_ws_userdb_get_user_record_more() {
 #[tokio::test]
 async fn test_varlink_conn_cache_reuses_connection() {
     let sockets = Arc::new(VarlinkSockets::from_socket_dir("/run/systemd").unwrap());
-    let state = AppState {
-        varlink_sockets: sockets,
-        authenticators: Arc::new(Vec::new()),
-    };
+    let state = AppState::new(sockets, Vec::new());
     let cache = VarlinkConnCache::new(None);
 
     let conn1 = get_varlink_connection("io.systemd.Hostname", &state, &cache)
@@ -3350,7 +3347,7 @@ mod sshauth_tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|m| m.starts_with("[DEBUG] auth: rejected GET /services: invalid token")),
+                .any(|m| m.starts_with(r#"[WARN] auth: rejected GET /services: "invalid token"#)),
             "the reason must be logged"
         );
     }
@@ -3360,6 +3357,80 @@ mod sshauth_tests {
         fn check_request(&self, _request: &AuthRequest) -> anyhow::Result<()> {
             anyhow::bail!("{}", self.0)
         }
+    }
+
+    #[tokio::test]
+    async fn test_auth_rejected_log_is_rate_limited() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        init_test_logger();
+        let app = make_auth_test_router(vec![Box::new(RejectingAuthenticator("nope"))]);
+        for _ in 0..AUTH_REJECTED_LOG_BURST * 3 {
+            let request = Request::get("/flood").body(Body::empty()).unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        let messages = TEST_LOG_MESSAGES.lock().unwrap();
+        let logged = messages
+            .iter()
+            .filter(|m| *m == r#"[WARN] auth: rejected GET /flood: "nope""#)
+            .count();
+        assert_eq!(logged, AUTH_REJECTED_LOG_BURST as usize);
+    }
+
+    fn logged(prefix: &str) -> Vec<String> {
+        let messages = TEST_LOG_MESSAGES.lock().unwrap();
+        messages
+            .iter()
+            .filter(|m| m.contains(prefix))
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn test_limited_log_says_what_the_last_period_left_out() {
+        init_test_logger();
+        let log = LimitedLog::new("left-out probes", 2, Duration::from_secs(60));
+        let start = Instant::now();
+        for (i, after) in [0, 0, 0, 59, 60, 60, 60].into_iter().enumerate() {
+            log.warn_at(
+                start + Duration::from_secs(after),
+                format_args!("left-out probe {i}"),
+            );
+        }
+        assert_eq!(
+            logged("left-out probe"),
+            [
+                "[WARN] left-out probe 0",
+                "[WARN] left-out probe 1",
+                "[WARN] 2 more left-out probes were not logged",
+                "[WARN] left-out probe 4",
+                "[WARN] left-out probe 5",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_limited_log_starts_over_after_a_quiet_period() {
+        init_test_logger();
+        let log = LimitedLog::new("quiet probes", 2, Duration::from_secs(60));
+        let start = Instant::now();
+        for (i, after) in [0, 3600, 3600, 3600].into_iter().enumerate() {
+            log.warn_at(
+                start + Duration::from_secs(after),
+                format_args!("quiet probe {i}"),
+            );
+        }
+        assert_eq!(
+            logged("quiet probe"),
+            [
+                "[WARN] quiet probe 0",
+                "[WARN] quiet probe 1",
+                "[WARN] quiet probe 2",
+            ]
+        );
     }
 
     /// Checks that the body tells the caller nothing about the
@@ -3395,7 +3466,7 @@ mod sshauth_tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|m| m == "[DEBUG] auth: rejected GET /services: error1; error2"),
+                .any(|m| m == r#"[WARN] auth: rejected GET /services: "error1; error2""#),
             "the mechanism errors must be logged"
         );
     }

@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::FileTypeExt;
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixStream};
 use tokio::signal;
@@ -850,6 +850,65 @@ impl Authenticator for AllowAllAuthenticator {
     }
 }
 
+/// How many rejected requests are logged per [`AUTH_REJECTED_LOG_PERIOD`].
+const AUTH_REJECTED_LOG_BURST: u32 = 10;
+const AUTH_REJECTED_LOG_PERIOD: Duration = Duration::from_secs(60);
+
+/// Logs up to `burst` warnings per `period` and counts the rest.
+struct LimitedLog {
+    /// What the summary calls the lines that were not logged.
+    what: &'static str,
+    burst: u32,
+    period: Duration,
+    window: std::sync::Mutex<LogWindow>,
+}
+
+struct LogWindow {
+    start: Instant,
+    seen: u32,
+}
+
+impl LimitedLog {
+    fn new(what: &'static str, burst: u32, period: Duration) -> Self {
+        let window = LogWindow {
+            start: Instant::now(),
+            seen: 0,
+        };
+        Self {
+            what,
+            burst,
+            period,
+            window: std::sync::Mutex::new(window),
+        }
+    }
+
+    /// Logs `message` as a warning unless this period had its `burst`
+    /// already. The first warning of a period also says how many the
+    /// period before left out.
+    fn warn(&self, message: std::fmt::Arguments) {
+        self.warn_at(Instant::now(), message);
+    }
+
+    fn warn_at(&self, now: Instant, message: std::fmt::Arguments) {
+        let mut window = self
+            .window
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if now.duration_since(window.start) >= self.period {
+            let left_out = window.seen.saturating_sub(self.burst);
+            if left_out > 0 {
+                warn!("{left_out} more {} were not logged", self.what);
+            }
+            window.start = now;
+            window.seen = 0;
+        }
+        window.seen = window.seen.saturating_add(1);
+        if window.seen <= self.burst {
+            warn!("{message}");
+        }
+    }
+}
+
 async fn auth_middleware(
     State(state): State<AppState>,
     request: axum::http::Request<axum::body::Body>,
@@ -901,10 +960,11 @@ async fn auth_middleware(
     } else {
         errors.join("; ")
     };
-    debug!(
-        "auth: rejected {} {}: {joined}",
+    // a caller must not be able to flood the log
+    state.auth_rejected_log.warn(format_args!(
+        "auth: rejected {} {}: {joined:?}",
         auth_request.method, auth_request.path
-    );
+    ));
     // the errors would tell a caller which mechanisms are enabled and why
     // each one turned it down
     (
@@ -918,6 +978,24 @@ async fn auth_middleware(
 struct AppState {
     varlink_sockets: Arc<VarlinkSockets>,
     authenticators: Arc<Vec<Box<dyn Authenticator>>>,
+    auth_rejected_log: Arc<LimitedLog>,
+}
+
+impl AppState {
+    fn new(
+        varlink_sockets: Arc<VarlinkSockets>,
+        authenticators: Vec<Box<dyn Authenticator>>,
+    ) -> Self {
+        Self {
+            varlink_sockets,
+            authenticators: Arc::new(authenticators),
+            auth_rejected_log: Arc::new(LimitedLog::new(
+                "rejected requests",
+                AUTH_REJECTED_LOG_BURST,
+                AUTH_REJECTED_LOG_PERIOD,
+            )),
+        }
+    }
 }
 
 /// The IDL of one interface, as fetched from a varlink socket.
@@ -1390,10 +1468,7 @@ fn create_router(
     varlink_sockets: VarlinkSockets,
     authenticators: Vec<Box<dyn Authenticator>>,
 ) -> Router {
-    let shared_state = AppState {
-        varlink_sockets: Arc::new(varlink_sockets),
-        authenticators: Arc::new(authenticators),
-    };
+    let shared_state = AppState::new(Arc::new(varlink_sockets), authenticators);
 
     // API routes behind auth middleware
     let api = Router::new()
